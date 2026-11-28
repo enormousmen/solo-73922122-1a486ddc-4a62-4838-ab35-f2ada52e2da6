@@ -9,7 +9,7 @@ from typing import Any
 
 from flask import Flask, jsonify, redirect, render_template, request, url_for
 
-from scheduler_core import Scheduler
+from scheduler_core import ReplayExpired, ReplayManager, Scheduler
 
 
 def _as_bool(source: Any, key: str, default: bool = False) -> bool:
@@ -53,6 +53,8 @@ def create_app(start_background: bool | None = None) -> Flask:
         save_delay_ticks=int(os.environ.get("SAVE_DELAY_TICKS", "2")),
     )
     app.extensions["scheduler"] = scheduler
+    replay_manager = ReplayManager()
+    app.extensions["replay_manager"] = replay_manager
 
     if start_background is None:
         start_background = os.environ.get("SCHEDULER_BACKGROUND", "1") != "0"
@@ -99,6 +101,7 @@ def create_app(start_background: bool | None = None) -> Flask:
             state=snapshot,
             tick_seconds=tick_seconds,
             error=request.args.get("error"),
+            open_replays=replay_manager.list_meta(),
         )
 
     @app.get("/healthz")
@@ -186,6 +189,174 @@ def create_app(start_background: bool | None = None) -> Flask:
     def reset():
         scheduler.reset()
         return respond("reset")
+
+    # ------------------------------------------------------------------
+    # Post-mortem replay ("复盘") — every action runs on an independent
+    # Scheduler copy; the live scheduler is never touched by these routes.
+    # ------------------------------------------------------------------
+    def replay_expired(exc: ReplayExpired):
+        if is_api_request():
+            return jsonify({"ok": False, "error": str(exc), "expired": True}), 410
+        return (
+            render_template("replay_expired.html", message=str(exc)),
+            410,
+        )
+
+    @app.post("/api/replays")
+    @app.post("/replays")
+    def start_replay():
+        data = request.get_json(silent=True) or request.form
+        round_id = str(data.get("round_id", "")).strip()
+        try:
+            tick = int(data.get("tick", 0))
+        except (TypeError, ValueError):
+            return error_response("复盘入口缺少有效的拍号")
+        try:
+            scene = scheduler.find_scene(round_id, tick)
+            session = replay_manager.start(scene)
+        except ReplayExpired as exc:
+            return replay_expired(exc)
+        if is_api_request():
+            return jsonify(
+                {
+                    "ok": True,
+                    "action": "start_replay",
+                    "replay_id": session.id,
+                    "meta": session.meta(),
+                }
+            )
+        return redirect(url_for("replay_page", replay_id=session.id))
+
+    @app.get("/api/replays")
+    def list_replays():
+        return jsonify({"ok": True, "replays": replay_manager.list_meta()})
+
+    @app.get("/api/replays/<replay_id>")
+    def api_replay_state(replay_id: str):
+        try:
+            session = replay_manager.get(replay_id)
+        except ReplayExpired as exc:
+            return replay_expired(exc)
+        return jsonify(
+            {
+                "ok": True,
+                "meta": session.meta(),
+                "state": session.replay.snapshot(),
+            }
+        )
+
+    @app.get("/replays/<replay_id>")
+    def replay_page(replay_id: str):
+        try:
+            session = replay_manager.get(replay_id)
+        except ReplayExpired as exc:
+            return render_template("replay_expired.html", message=str(exc)), 410
+        return render_template(
+            "replay.html",
+            replay_id=replay_id,
+            meta=session.meta(),
+            state=session.replay.snapshot(),
+        )
+
+    def _replay_session_or_response(replay_id: str):
+        try:
+            return replay_manager.get(replay_id), None
+        except ReplayExpired as exc:
+            return None, replay_expired(exc)
+
+    def _replay_error(replay_id: str, message: str, status: int = 400):
+        if is_api_request():
+            return jsonify({"ok": False, "error": message}), status
+        return redirect(url_for("replay_page", replay_id=replay_id, error=message))
+
+    @app.post("/api/replays/<replay_id>/restart")
+    @app.post("/replays/<replay_id>/restart")
+    def restart_replay(replay_id: str):
+        session, response = _replay_session_or_response(replay_id)
+        if response is not None:
+            return response
+        replay_manager.restart(replay_id)
+        if is_api_request():
+            return jsonify({"ok": True, "action": "restart_replay", "meta": session.meta()})
+        return redirect(url_for("replay_page", replay_id=replay_id))
+
+    @app.post("/api/replays/<replay_id>/tick")
+    @app.post("/replays/<replay_id>/tick")
+    def replay_tick(replay_id: str):
+        session, response = _replay_session_or_response(replay_id)
+        if response is not None:
+            return response
+        data = request.get_json(silent=True) or request.form
+        try:
+            count = int(data.get("count", request.args.get("count", 1)))
+        except (TypeError, ValueError):
+            count = 1
+        session.replay.tick(count)
+        if is_api_request():
+            return jsonify({"ok": True, "state": session.replay.snapshot()})
+        return redirect(url_for("replay_page", replay_id=replay_id))
+
+    @app.post("/api/replays/<replay_id>/nodes/<node_id>/hold")
+    @app.post("/replays/<replay_id>/nodes/<node_id>/hold")
+    def replay_hold(replay_id: str, node_id: str):
+        session, response = _replay_session_or_response(replay_id)
+        if response is not None:
+            return response
+        data = request.get_json(silent=True) or request.form
+        hold = _as_bool(data, "hold", not _as_bool(data, "release", False))
+        try:
+            session.replay.set_hold_receipts(node_id, hold)
+        except KeyError as exc:
+            return _replay_error(replay_id, str(exc), 404)
+        if is_api_request():
+            return jsonify({"ok": True, "state": session.replay.snapshot()})
+        return redirect(url_for("replay_page", replay_id=replay_id))
+
+    @app.post("/api/replays/<replay_id>/nodes/<node_id>/release-receipts")
+    @app.post("/replays/<replay_id>/nodes/<node_id>/release-receipts")
+    def replay_release_node_receipts(replay_id: str, node_id: str):
+        session, response = _replay_session_or_response(replay_id)
+        if response is not None:
+            return response
+        data = request.get_json(silent=True) or request.form
+        unhold = _as_bool(data, "unhold", False)
+        try:
+            receipts = session.replay.release_node_receipts(node_id, unhold=unhold)
+        except KeyError as exc:
+            return _replay_error(replay_id, str(exc), 404)
+        if is_api_request():
+            return jsonify({"ok": True, "receipts": receipts})
+        return redirect(url_for("replay_page", replay_id=replay_id))
+
+    @app.post("/api/replays/<replay_id>/nodes/<node_id>/fail-save")
+    @app.post("/replays/<replay_id>/nodes/<node_id>/fail-save")
+    def replay_fail_save(replay_id: str, node_id: str):
+        session, response = _replay_session_or_response(replay_id)
+        if response is not None:
+            return response
+        data = request.get_json(silent=True) or request.form
+        enabled = _as_bool(data, "enabled", True)
+        try:
+            session.replay.simulate_save_failure(node_id, enabled)
+        except KeyError as exc:
+            return _replay_error(replay_id, str(exc), 404)
+        if is_api_request():
+            return jsonify({"ok": True, "state": session.replay.snapshot()})
+        return redirect(url_for("replay_page", replay_id=replay_id))
+
+    @app.post("/api/replays/<replay_id>/receipts/<receipt_id>/release")
+    @app.post("/replays/<replay_id>/receipts/<receipt_id>/release")
+    def replay_release_receipt(replay_id: str, receipt_id: str):
+        session, response = _replay_session_or_response(replay_id)
+        if response is not None:
+            return response
+        try:
+            receipt = session.replay.release_receipt(receipt_id)
+        except KeyError as exc:
+            return _replay_error(replay_id, str(exc), 404)
+        if is_api_request():
+            return jsonify({"ok": True, "receipt": receipt})
+        return redirect(url_for("replay_page", replay_id=replay_id))
 
     return app
 

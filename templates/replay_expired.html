@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>复盘入口已过期 · 双节点训练调度台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div>
+    <h1>复盘入口已过期</h1>
+    <p class="subtitle">该链接指向的拍末现场已不可用</p>
+  </div>
+  <div class="cluster-meta">
+    <a class="button secondary" href="{{ url_for('index') }}">返回训练页</a>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="card expired-card">
+    <h2>无法打开此复盘入口</h2>
+    <div class="banner error">{{ message }}</div>
+    <p class="hint">
+      说明：调度器只保留本轮最近 20 个已完成拍的现场；线上重置会开启新一轮，
+      旧轮页面即使指向与新轮相同的拍号，也不能再打开。<br>
+      已经开启的复盘不受影响——若你之前已打开过复盘页，可继续在该页面操作，
+      或使用其中的“回到原拍重试”。
+    </p>
+    <p>
+      <a class="button primary" href="{{ url_for('index') }}">回到训练页选择当前轮现场</a>
+    </p>
+  </section>
+</main>
+</body>
+</html>

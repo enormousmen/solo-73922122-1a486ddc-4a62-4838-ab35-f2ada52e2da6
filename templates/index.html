@@ -14,6 +14,7 @@
     <p class="subtitle">每台节点最多一单 · 双机单齐机启动 · 保存步数并停算确认后才收回节点</p>
   </div>
   <div class="cluster-meta">
+    <span class="pill">第 {{ state.round_no }} 轮</span>
     <span class="pill">tick #{{ state.tick }}</span>
     <span class="pill">{{ state.time }}</span>
     <span class="pill warn">暂扣回执 {{ state.counts.held_receipts }}</span>
@@ -64,6 +65,56 @@
     <p class="empty">队列中没有等待的任务。</p>
     {% endif %}
     <p class="hint">规则：队首双机单被不可暂停任务挡住时，空闲节点优先回填后面的可暂停单机单；一旦只剩可暂停占用，停止派发单机单并请求保存停算。</p>
+  </section>
+
+  <section class="replay-section">
+    <h2>故障复盘（最近 {{ state.scene_limit }} 个已完成拍的现场）</h2>
+    <div class="card replay-card">
+      {% if state.scenes %}
+      <p class="hint">
+        双机单开工失败后，可挑一个故障前的拍末现场开启复盘：副本支持手动推进、暂扣/放行回执、
+        模拟保存失败，用来试验不同的回执放行次序。复盘只操作副本，线上照常推进；线上重置后旧入口会提示过期。
+      </p>
+      <div class="scene-grid">
+        {% for scene in state.scenes %}
+        <form method="post" action="{{ url_for('start_replay') }}" class="scene-form" data-testid="scene-item">
+          <input type="hidden" name="round_id" value="{{ scene.round_id }}">
+          <input type="hidden" name="tick" value="{{ scene.tick }}">
+          <div class="scene-head">
+            <strong>第 {{ scene.tick }} 拍拍末</strong>
+            <span class="muted">{{ scene.created_time }}</span>
+          </div>
+          <div class="scene-owners">
+            {% for owner in scene.node_owners %}
+            <span class="tag">{{ owner.id }}：{{ owner.state_label }}{% if owner.job_id %} · {{ owner.job_id }}{% endif %}</span>
+            {% endfor %}
+          </div>
+          <div class="scene-tags">
+            {% if scene.preparing_dual %}<span class="tag warn">双机单 {{ scene.preparing_dual }} 准备中</span>{% endif %}
+            {% if scene.held_receipts %}<span class="tag warn">暂扣回执 {{ scene.held_receipts }}</span>{% endif %}
+          </div>
+          <button class="button primary small" type="submit">开启复盘</button>
+        </form>
+        {% endfor %}
+      </div>
+      {% else %}
+      <p class="empty">本轮还没有已完成的拍；推进至少一个 tick 后会在此保留拍末现场。</p>
+      {% endif %}
+
+      {% if open_replays %}
+      <h4>已开启的复盘（线上重置或现场淘汰后仍可继续）</h4>
+      <ul class="open-replay-list">
+        {% for replay in open_replays %}
+        <li>
+          <a class="button secondary small" href="{{ url_for('replay_page', replay_id=replay.id) }}">
+            {{ replay.id }} · {{ replay.source_label }}
+          </a>
+          <span class="muted">副本 tick #{{ replay.current_tick }} · 重试 {{ replay.restart_count }} 次</span>
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </div>
   </section>
 
   <section class="nodes-section">

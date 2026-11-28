@@ -6,9 +6,11 @@ unit-tested without a web server or Docker.
 
 from __future__ import annotations
 
+import copy
 import threading
 import time
-from dataclasses import dataclass, field
+import uuid
+from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
 
@@ -130,17 +132,145 @@ class Node:
         return data
 
 
+# How many completed-tick scenes a round keeps for post-mortem replay.
+SCENE_LIMIT = 20
+
+
+@dataclass
+class Scene:
+    """A full scheduler scene captured at the end of a completed tick."""
+
+    round_id: str
+    round_no: int
+    tick: int
+    created_time: str
+    export: dict[str, Any]
+
+    def summary(self) -> dict[str, Any]:
+        nodes = self.export["nodes"]
+        jobs = self.export["jobs"]
+        held = sum(1 for r in self.export["receipts"].values() if r["status"] == "held")
+        dual = next(
+            (
+                j
+                for j in jobs.values()
+                if j["kind"] == "dual" and j["status"] == "preparing"
+            ),
+            None,
+        )
+        return {
+            "round_id": self.round_id,
+            "round_no": self.round_no,
+            "tick": self.tick,
+            "created_time": self.created_time,
+            "created_label": f"第 {self.round_no} 轮 · 拍末第 {self.tick} 拍",
+            "held_receipts": held,
+            "preparing_dual": dual["id"] if dual else None,
+            "node_owners": [
+                {
+                    "id": node_id,
+                    "state": node["state"],
+                    "state_label": NODE_STATE_LABELS.get(node["state"], node["state"]),
+                    "job_id": node["job_id"],
+                    "step": node["step"],
+                }
+                for node_id, node in nodes.items()
+            ],
+        }
+
+
+class ReplayExpired(Exception):
+    """Raised when an old page points at a scene that no longer exists."""
+
+
+@dataclass
+class ReplaySession:
+    id: str
+    source_round_id: str
+    source_round_no: int
+    source_tick: int
+    base_export: dict[str, Any]
+    replay: "Scheduler"
+    created_time: str
+    restart_count: int = 0
+
+    def meta(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "source_round_id": self.source_round_id,
+            "source_round_no": self.source_round_no,
+            "source_tick": self.source_tick,
+            "created_time": self.created_time,
+            "restart_count": self.restart_count,
+            "current_tick": self.replay.tick_count,
+            "source_label": f"第 {self.source_round_no} 轮 · 第 {self.source_tick} 拍现场",
+        }
+
+
+class ReplayManager:
+    """Keeps post-mortem replay sessions alive across live resets.
+
+    Each replay owns an independent Scheduler copy; the live scheduler keeps
+    advancing regardless of what happens inside a replay.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.sessions: dict[str, ReplaySession] = {}
+        self._seq = 0
+
+    def start(self, scene: Scene) -> ReplaySession:
+        with self.lock:
+            self._seq += 1
+            session_id = f"RP-{self._seq:04d}"
+            replay = Scheduler.from_export(copy.deepcopy(scene.export))
+            session = ReplaySession(
+                id=session_id,
+                source_round_id=scene.round_id,
+                source_round_no=scene.round_no,
+                source_tick=scene.tick,
+                base_export=copy.deepcopy(scene.export),
+                replay=replay,
+                created_time=time.strftime("%H:%M:%S"),
+            )
+            self.sessions[session_id] = session
+            return session
+
+    def get(self, session_id: str) -> ReplaySession:
+        with self.lock:
+            session = self.sessions.get(session_id)
+            if session is None:
+                raise ReplayExpired(
+                    f"复盘 {session_id} 已不存在（演示状态重置或服务重启会清空内存中的复盘）"
+                )
+            return session
+
+    def restart(self, session_id: str) -> ReplaySession:
+        with self.lock:
+            session = self.get(session_id)
+            session.replay = Scheduler.from_export(copy.deepcopy(session.base_export))
+            session.restart_count += 1
+            return session
+
+    def list_meta(self) -> list[dict[str, Any]]:
+        with self.lock:
+            return [s.meta() for s in self.sessions.values()]
+
+
 class Scheduler:
     def __init__(
         self,
         steps_per_tick: int = 3,
         save_delay_ticks: int = 2,
         log_limit: int = 200,
+        scene_limit: int = SCENE_LIMIT,
+        round_no: int = 1,
     ) -> None:
         self.lock = threading.RLock()
         self.steps_per_tick = max(1, int(steps_per_tick))
         self.save_delay_ticks = max(1, int(save_delay_ticks))
         self.log_limit = log_limit
+        self.scene_limit = max(1, int(scene_limit))
 
         self.tick_count = 0
         self.jobs: dict[str, Job] = {}
@@ -153,6 +283,13 @@ class Scheduler:
         self._job_seq = 0
         self._receipt_seq = 0
         self._event_seq = 0
+
+        # Round identity: reset() starts a new round with a fresh random id so
+        # pages opened against the old round can be told apart even when the
+        # new round reaches the same tick numbers.
+        self.round_no = max(1, int(round_no))
+        self.round_id = uuid.uuid4().hex
+        self.scenes: list[Scene] = []
 
         self.log("调度器已启动：两台模拟节点，每台最多一个任务", level="success")
 
@@ -194,6 +331,10 @@ class Scheduler:
                 "time": time.strftime("%H:%M:%S"),
                 "steps_per_tick": self.steps_per_tick,
                 "save_delay_ticks": self.save_delay_ticks,
+                "round_id": self.round_id,
+                "round_no": self.round_no,
+                "scene_limit": self.scene_limit,
+                "scenes": [scene.summary() for scene in reversed(self.scenes)],
                 "nodes": nodes,
                 "jobs": jobs,
                 "queue": queue,
@@ -368,10 +509,97 @@ class Scheduler:
 
     def reset(self) -> None:
         with self.lock:
+            next_round = self.round_no + 1
             self.__init__(  # type: ignore[misc]
                 steps_per_tick=self.steps_per_tick,
                 save_delay_ticks=self.save_delay_ticks,
                 log_limit=self.log_limit,
+                scene_limit=self.scene_limit,
+                round_no=next_round,
+            )
+
+    # ------------------------------------------------------------------
+    # Scene capture / deep-copy replay support
+    # ------------------------------------------------------------------
+    def export_state(self) -> dict[str, Any]:
+        """Return a plain-data deep copy of the full scheduler state.
+
+        The threading lock is deliberately excluded so the result is fully
+        copyable; a fresh lock is created when the state is imported again.
+        """
+        with self.lock:
+            return {
+                "steps_per_tick": self.steps_per_tick,
+                "save_delay_ticks": self.save_delay_ticks,
+                "log_limit": self.log_limit,
+                "scene_limit": self.scene_limit,
+                "tick_count": self.tick_count,
+                "jobs": {jid: asdict(job) for jid, job in self.jobs.items()},
+                "queued_order": list(self.queued_order),
+                "nodes": {nid: asdict(node) for nid, node in self.nodes.items()},
+                "receipts": {rid: asdict(r) for rid, r in self.receipts.items()},
+                "receipt_order": list(self.receipt_order),
+                "events": copy.deepcopy(self.events),
+                "_job_seq": self._job_seq,
+                "_receipt_seq": self._receipt_seq,
+                "_event_seq": self._event_seq,
+                "round_no": self.round_no,
+                "round_id": self.round_id,
+            }
+
+    @classmethod
+    def from_export(cls, export: dict[str, Any]) -> "Scheduler":
+        """Rebuild an independent Scheduler instance from export_state()."""
+        data = copy.deepcopy(export)
+        scheduler = cls(
+            steps_per_tick=data["steps_per_tick"],
+            save_delay_ticks=data["save_delay_ticks"],
+            log_limit=data["log_limit"],
+            scene_limit=data.get("scene_limit", SCENE_LIMIT),
+            round_no=data.get("round_no", 1),
+        )
+        scheduler.tick_count = data["tick_count"]
+        scheduler.jobs = {jid: Job(**values) for jid, values in data["jobs"].items()}
+        scheduler.queued_order = list(data["queued_order"])
+        scheduler.nodes = {nid: Node(**values) for nid, values in data["nodes"].items()}
+        scheduler.receipts = {
+            rid: Receipt(**values) for rid, values in data["receipts"].items()
+        }
+        scheduler.receipt_order = list(data["receipt_order"])
+        scheduler.events = copy.deepcopy(data["events"])
+        scheduler._job_seq = data["_job_seq"]
+        scheduler._receipt_seq = data["_receipt_seq"]
+        scheduler._event_seq = data["_event_seq"]
+        scheduler.round_id = data["round_id"]
+        # Replay forks start without captured scenes of their own.
+        scheduler.scenes = []
+        return scheduler
+
+    def _capture_scene(self) -> None:
+        scene = Scene(
+            round_id=self.round_id,
+            round_no=self.round_no,
+            tick=self.tick_count,
+            created_time=time.strftime("%H:%M:%S"),
+            export=self.export_state(),
+        )
+        self.scenes.append(scene)
+        if len(self.scenes) > self.scene_limit:
+            self.scenes = self.scenes[-self.scene_limit :]
+
+    def find_scene(self, round_id: str, tick: int) -> Scene:
+        """Locate a scene; raise ReplayExpired when the old page is stale."""
+        with self.lock:
+            if round_id != self.round_id:
+                raise ReplayExpired(
+                    "该复盘入口来自上一轮调度（线上已重置）；即使新轮已有同号拍，"
+                    "旧轮现场也已过期，请回到训练页选择新轮现场"
+                )
+            for scene in self.scenes:
+                if scene.tick == int(tick):
+                    return scene
+            raise ReplayExpired(
+                f"第 {tick} 拍现场已过期：调度器只保留本轮最近 {self.scene_limit} 个已完成拍的现场"
             )
 
     # ------------------------------------------------------------------
@@ -385,6 +613,8 @@ class Scheduler:
                 self._advance_running_work()
                 self._complete_due_checkpoints()
                 self.reconcile()
+                # Keep the scene of every completed tick (ring of newest N).
+                self._capture_scene()
 
     def _advance_running_work(self) -> None:
         finished_duals: list[Job] = []
